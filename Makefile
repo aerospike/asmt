@@ -61,6 +61,11 @@ asmt: target_dir $(ASMT_OBJECTS)
 # Unit tests. The test includes asmt.c to reach its static functions, so it
 # only needs hardware.o (and the same libraries) to link.
 ASMT_TEST_BINARY = $(DIR_BIN)/asmt_test
+# The compressed-file test skips its two 4 GiB round trips by default.
+# ZFILE_TEST_ARGS=--full runs them: about 4.3 GiB free under TMPDIR (or /tmp,
+# which is RAM if it is a tmpfs) and about 20 seconds.
+ASMT_ZFILE_TEST_BINARY = $(DIR_BIN)/asmt_zfile_test
+ZFILE_TEST_ARGS ?=
 HARDWARE_OBJECT = $(DIR_OBJ)/src/hardware.o
 
 .PHONY: test
@@ -68,8 +73,12 @@ test: target_dir $(HARDWARE_OBJECT)
 	@echo "Building $(ASMT_TEST_BINARY)"
 	$(CC) $(CFLAGS) -o $(ASMT_TEST_BINARY) $(INCLUDES) \
 		tests/test_validate_file_name.c $(HARDWARE_OBJECT) $(LIBRARIES)
+	$(CC) $(CFLAGS) -o $(ASMT_ZFILE_TEST_BINARY) $(INCLUDES) \
+		tests/test_zfile.c $(HARDWARE_OBJECT) $(LIBRARIES)
 	@echo "Running $(ASMT_TEST_BINARY)"
 	./$(ASMT_TEST_BINARY)
+	@echo "Running $(ASMT_ZFILE_TEST_BINARY) $(ZFILE_TEST_ARGS)"
+	./$(ASMT_ZFILE_TEST_BINARY) $(ZFILE_TEST_ARGS)
 
 .PHONY: rpm
 rpm:
