@@ -342,6 +342,27 @@ enum {
 	CMPCHUNK_START = 1024
 };
 
+// zlib counts bytes in a 32-bit uInt, so a segment of 4 GiB or more must be
+// handed to zlib (deflate, crc32) in pieces no larger than this.
+#define ZLIB_MAX_IN ((size_t)1 << 30)
+
+// crc32() over a buffer of any size.
+static uLong
+crc32_big(uLong crc, const void* buf, size_t len)
+{
+	const Bytef* p = (const Bytef*)buf;
+
+	while (len != 0) {
+		uInt n = len > ZLIB_MAX_IN ? (uInt)ZLIB_MAX_IN : (uInt)len;
+
+		crc = crc32(crc, p, n);
+		p += n;
+		len -= n;
+	}
+
+	return crc;
+}
+
 // Maximum number of primary stages.
 enum {
 	MAX_PRI_STAGES = 2048
@@ -1456,7 +1477,7 @@ stat_segment(int shmid, as_segment_t** segment, int* error)
 			return false;
 		}
 
-		sp->crc32 = crc32(g_crc32_init, memptr, (uInt)sp->segsz);
+		sp->crc32 = crc32_big(g_crc32_init, memptr, sp->segsz);
 		shmdt(memptr);
 	}
 	else {
@@ -1644,6 +1665,7 @@ get_file_nsnm_compressed(key_t key)
 			printf("Could not seek to header in compressed file.\n");
 		}
 
+		close(fd);
 		return NULL;
 	}
 
@@ -1652,6 +1674,7 @@ get_file_nsnm_compressed(key_t key)
 			printf("Could not read header from compressed file.\n");
 		}
 
+		close(fd);
 		return NULL;
 	}
 
@@ -1663,6 +1686,7 @@ get_file_nsnm_compressed(key_t key)
 					" expecting 0x%08x, found 0x%08x.\n", CMPHDR_MAG2, header.magic);
 		}
 
+		close(fd);
 		return NULL;
 	}
 
@@ -1672,6 +1696,7 @@ get_file_nsnm_compressed(key_t key)
 					" expecting 0x%08x, found 0x%08x.\n", CMPHDR_VER, header.version);
 		}
 
+		close(fd);
 		return NULL;
 	}
 
@@ -1695,6 +1720,7 @@ get_file_nsnm_compressed(key_t key)
 			printf("Unable to initialize compression engine.\n");
 		}
 
+		close(fd);
 		return NULL;
 	}
 
@@ -1708,6 +1734,7 @@ get_file_nsnm_compressed(key_t key)
 		}
 
 		(void)inflateEnd(&infstream);
+		close(fd);
 		return NULL;
 	}
 
@@ -1723,6 +1750,7 @@ get_file_nsnm_compressed(key_t key)
 		}
 	
 		(void)inflateEnd(&infstream);
+		close(fd);
 		return NULL;
 	}
 
@@ -1739,6 +1767,7 @@ get_file_nsnm_compressed(key_t key)
 		free(cmp_buf);
 		cmp_buf = NULL;
 		free(buf);
+		close(fd);
 
 		return NULL;
 	}
@@ -1746,6 +1775,10 @@ get_file_nsnm_compressed(key_t key)
 	// If read(2) returned no bytes, we're done.
 
 	if (bytes_read == 0) {
+		(void)inflateEnd(&infstream);
+		free(cmp_buf);
+		free(buf);
+		close(fd);
 		return NULL;
 	}
 
@@ -1823,11 +1856,25 @@ get_file_nsnm_compressed(key_t key)
 		free(cmp_buf);
 		cmp_buf = NULL;
 		free(buf);
+		close(fd);
 
 		return NULL;
 	}
 
 	(void)inflateEnd(&infstream);
+
+	// The namespace name sits at a fixed offset near the start of the data
+	// segment. If the stream did not decompress that far (e.g. an empty stream
+	// from an older asmt that truncated 4 GiB segments), there is no name -
+	// do NOT read it from the uninitialized buffer.
+
+	if (infstream.total_out < DATA_NAMESPACE_OFF + NAMESPACE_LEN) {
+		free(cmp_buf);
+		cmp_buf = NULL;
+		free(buf);
+		close(fd);
+		return NULL;
+	}
 
 	// Extract nsnm from buffer.
 
@@ -1840,6 +1887,7 @@ get_file_nsnm_compressed(key_t key)
 	free(cmp_buf);
 	cmp_buf = NULL;
 	free(buf);
+	close(fd);
 
 	return strdup(nsnm);
 }
@@ -3285,27 +3333,46 @@ zwrite_file(int fd, const void* buf, size_t segsz, mode_t mode,
 		return false;
 	}
 
-	// Whole segment is available in buf.
+	// Whole segment is available in buf, but zlib's avail_in is a 32-bit
+	// uInt: feed it at most ZLIB_MAX_IN bytes at a time, and only ask for
+	// Z_FINISH once the last piece has been handed over.
 
-	defstream.avail_in = (uInt)segsz;
-	defstream.next_in = (Bytef*)buf;
+	const Bytef* next_in = (const Bytef*)buf;
+	size_t remaining_in = segsz;
+
+	defstream.avail_in = 0;
+	defstream.next_in = (Bytef*)next_in;
 
 	// Actually compress the segment.
 
 	int ret;
 
 	do {
+		if (defstream.avail_in == 0 && remaining_in != 0) {
+			uInt n = remaining_in > ZLIB_MAX_IN ?
+					(uInt)ZLIB_MAX_IN : (uInt)remaining_in;
+
+			defstream.next_in = (Bytef*)next_in;
+			defstream.avail_in = n;
+			next_in += n;
+			remaining_in -= n;
+		}
+
+		int flush = remaining_in == 0 ? Z_FINISH : Z_NO_FLUSH;
+
 		// Compress one chunk at a time.
 
 		defstream.avail_out = (uInt)CMPCHUNK;
 		defstream.next_out = (Bytef*)cmp_buf;
 
-		ret = deflate(&defstream, Z_FINISH);
+		ret = deflate(&defstream, flush);
+
 		if (ret == Z_STREAM_ERROR) {
 			if (g_verbose) {
 				printf("Could not compress file.\n");
 			}
 
+			(void)deflateEnd(&defstream);
 			free(cmp_buf);
 			cmp_buf = NULL;
 			return false;
@@ -3325,13 +3392,15 @@ zwrite_file(int fd, const void* buf, size_t segsz, mode_t mode,
 			cmp_buf = NULL;
 			return false;
 		}
-	} while (defstream.avail_out == 0);
+	} while (ret != Z_STREAM_END);
 
-	// Finished compressing. Was it successful?
+	// Finished compressing. Was the whole segment consumed?
 
-	if (defstream.avail_in != 0) {
+	if (defstream.avail_in != 0 || remaining_in != 0
+			|| (size_t)defstream.total_in != segsz) {
 		if (g_verbose) {
-			printf("Failed to compress file.\n");
+			printf("Failed to compress file: compressed %lu of %lu bytes.\n",
+					(unsigned long)defstream.total_in, (unsigned long)segsz);
 		}
 
 		(void)deflateEnd(&defstream);
@@ -3456,7 +3525,7 @@ pwrite_file(int fd, const void* buf, size_t segsz, mode_t mode,
 		// Should we compute crc32? If so, apply to this chunk.
 
 		if (g_crc32) {
-			*crc = crc32(*crc, buf, (uInt)bytes_written);
+			*crc = crc32_big(*crc, buf, (size_t)bytes_written);
 		}
 
 		// If only partial write, set up next chunk.
@@ -3469,7 +3538,7 @@ pwrite_file(int fd, const void* buf, size_t segsz, mode_t mode,
 	// Finish crc32 computation on last chunk, if incomplete.
 
 	if (bytes_written >= 0 && g_crc32) {
-		*crc = crc32(*crc, buf, (uInt)bytes_written);
+		*crc = crc32_big(*crc, buf, (size_t)bytes_written);
 	}
 
 	// Set file ownership.
@@ -3610,103 +3679,26 @@ zread_file(int fd, void* buf, size_t filsz, size_t segsz, int shmid,
 		return false;
 	}
 
-	// Decompress file one chunk at a time.
+	// Decompress file one chunk at a time, straight into the segment. Never
+	// let zlib write past the end of the segment, and insist that the stream
+	// ends exactly at segsz bytes: a short stream (e.g. one written by an
+	// older asmt that truncated segments of 4 GiB or more) is an error, not a
+	// partially restored segment.
 
-	size_t have_bytes = 0;
-	void* my_buf = buf;
+	size_t produced = 0;
+	uint8_t overflow_byte;
 
-	do {
+	ret = Z_OK;
 
-		// Read a chunk of the file into cmp_buf.
+	while (ret != Z_STREAM_END) {
+		if (infstream.avail_in == 0) {
+			// Read a chunk of the file into cmp_buf.
 
-		ssize_t bytes_read = read(fd, (void*)cmp_buf, CMPCHUNK);
+			ssize_t bytes_read = read(fd, (void*)cmp_buf, CMPCHUNK);
 
-		if (bytes_read < 0) {
-			if (g_verbose) {
-				printf("Error while reading compressed file.\n");
-			}
-
-			(void)inflateEnd(&infstream);
-			free(cmp_buf);
-			cmp_buf = NULL;
-			return false;
-		}
-
-		// If read(2) returned no bytes, we're done.
-
-		if (bytes_read == 0) {
-			break;
-		}
-
-		infstream.avail_in = (uInt)bytes_read;
-		infstream.next_in = cmp_buf;
-
-		do {
-			infstream.avail_out = CMPCHUNK;
-			my_buf += have_bytes;
-			infstream.next_out = my_buf;
-
-			ret = inflate(&infstream, Z_SYNC_FLUSH);
-
-			switch (ret) {
-			case Z_ERRNO:
-			case Z_NEED_DICT:
-			case Z_DATA_ERROR:
-			case Z_MEM_ERROR:
-			case Z_STREAM_ERROR:
-
+			if (bytes_read < 0) {
 				if (g_verbose) {
-					printf("Error while decompressing file");
-				}
-
-				switch (ret) {
-
-				case Z_ERRNO:
-					if (g_verbose) {
-						printf(": error reading compressed file");
-					}
-
-					break;
-
-				case Z_STREAM_ERROR:
-					if (g_verbose) {
-						printf(": invalid compression level");
-					}
-
-					break;
-
-				case Z_DATA_ERROR:
-					if (g_verbose) {
-						printf(": invalid or incomplete deflate data");
-					}
-
-					break;
-
-				case Z_MEM_ERROR:
-					if (g_verbose) {
-						printf(": out of memory");
-					}
-
-					break;
-
-				case Z_VERSION_ERROR:
-					if (g_verbose) {
-						printf(": zlib version mismatch");
-					}
-
-					break;
-
-				default:
-					if (g_verbose) {
-						printf(": unknown error (%d)", ret);
-					}
-
-					break;
-				}
-
-				if (g_verbose) {
-					printf(" (%lu bytes into file).\n",
-							infstream.total_in + CMPHDR_LEN);
+					printf("Error while reading compressed file.\n");
 				}
 
 				(void)inflateEnd(&infstream);
@@ -3715,14 +3707,133 @@ zread_file(int fd, void* buf, size_t filsz, size_t segsz, int shmid,
 				return false;
 			}
 
-			have_bytes = CMPCHUNK - infstream.avail_out;
-		} while (infstream.avail_out == 0);
-	} while (ret != Z_STREAM_END);
+			// End of file before end of compressed stream.
+
+			if (bytes_read == 0) {
+				break;
+			}
+
+			infstream.avail_in = (uInt)bytes_read;
+			infstream.next_in = cmp_buf;
+		}
+
+		size_t room = segsz - produced;
+		uInt out_len;
+
+		if (room == 0) {
+			// Segment is full - only the stream trailer may remain. Any
+			// further output lands in overflow_byte and is an error.
+			infstream.next_out = &overflow_byte;
+			out_len = 1;
+		}
+		else {
+			infstream.next_out = (Bytef*)buf + produced;
+			out_len = room > CMPCHUNK ? (uInt)CMPCHUNK : (uInt)room;
+		}
+
+		infstream.avail_out = out_len;
+
+		ret = inflate(&infstream, Z_NO_FLUSH);
+
+		switch (ret) {
+		case Z_ERRNO:
+		case Z_NEED_DICT:
+		case Z_DATA_ERROR:
+		case Z_MEM_ERROR:
+		case Z_STREAM_ERROR:
+
+			if (g_verbose) {
+				printf("Error while decompressing file");
+			}
+
+			switch (ret) {
+
+			case Z_ERRNO:
+				if (g_verbose) {
+					printf(": error reading compressed file");
+				}
+
+				break;
+
+			case Z_STREAM_ERROR:
+				if (g_verbose) {
+					printf(": invalid compression level");
+				}
+
+				break;
+
+			case Z_DATA_ERROR:
+				if (g_verbose) {
+					printf(": invalid or incomplete deflate data");
+				}
+
+				break;
+
+			case Z_MEM_ERROR:
+				if (g_verbose) {
+					printf(": out of memory");
+				}
+
+				break;
+
+			case Z_VERSION_ERROR:
+				if (g_verbose) {
+					printf(": zlib version mismatch");
+				}
+
+				break;
+
+			default:
+				if (g_verbose) {
+					printf(": unknown error (%d)", ret);
+				}
+
+				break;
+			}
+
+			if (g_verbose) {
+				printf(" (%lu bytes into file).\n",
+						infstream.total_in + CMPHDR_LEN);
+			}
+
+			(void)inflateEnd(&infstream);
+			free(cmp_buf);
+			cmp_buf = NULL;
+			return false;
+		}
+
+		if (room == 0) {
+			if (infstream.avail_out != out_len) {
+				if (g_verbose) {
+					printf("Compressed file holds more than the %lu-byte"
+							" segment.\n", (unsigned long)segsz);
+				}
+
+				(void)inflateEnd(&infstream);
+				free(cmp_buf);
+				cmp_buf = NULL;
+				return false;
+			}
+		}
+		else {
+			produced += out_len - infstream.avail_out;
+		}
+	}
 
 	(void)inflateEnd(&infstream);
 
 	free(cmp_buf);
 	cmp_buf = NULL;
+
+	if (ret != Z_STREAM_END || produced != segsz) {
+		if (g_verbose) {
+			printf("Compressed file is incomplete: it restores %lu of %lu"
+					" bytes. The backup is not usable.\n",
+					(unsigned long)produced, (unsigned long)segsz);
+		}
+
+		return false;
+	}
 
 	// Retrieve crc32, if requested.
 
@@ -3785,7 +3896,7 @@ pread_file(int fd, void* buf, size_t segsz, int shmid, mode_t mode,
 		// Should we compute crc32? If so, apply to this chunk.
 
 		if (g_crc32) {
-			*crc = crc32(*crc, buf, (uInt)bytes_read);
+			*crc = crc32_big(*crc, buf, (size_t)bytes_read);
 		}
 
 		// If only partial read, set up next chunk.
@@ -3799,7 +3910,7 @@ pread_file(int fd, void* buf, size_t segsz, int shmid, mode_t mode,
 		// Finish crc32 computation on last chunk, if incomplete.
 
 		if (g_crc32) {
-			*crc = crc32(*crc, buf, (uInt)bytes_read);
+			*crc = crc32_big(*crc, buf, (size_t)bytes_read);
 		}
 
 		// Set segment ownership.
@@ -3940,7 +4051,7 @@ analyze_restore(void)
 
 			fp->nsnm = get_file_nsnm(fp->key);
 
-			if (strcmp(g_nsnm, fp->nsnm) != 0) {
+			if (fp->nsnm == NULL || strcmp(g_nsnm, fp->nsnm) != 0) {
 				continue;
 			}
 
@@ -4265,15 +4376,42 @@ analyze_restore_candidate(as_file_t* fps, uint32_t n_fps, uint32_t base_ix)
 	as_file_t dfps[MAX_DATA_STAGES] = { 0 };
 	uint32_t n_dfps = 0;
 
+	bool data_name_mismatch = false;
+
 	for (uint32_t ix = 0; ix < n_fps; ix++) {
 		as_file_t* fp = &fps[ix];
 
-		if (fp->type == TYPE_DAT_STAGE && fp->inst == inst) {
+		// Match data stages to the namespace by instance and namespace id,
+		// both taken from the file name (the shared memory key), as for every
+		// other segment type. The name inside the data file is only a cross
+		// check: it may be missing, e.g. in an empty file from an older asmt
+		// that truncated 4 GiB segments, and must never re-home a file to a
+		// different namespace.
+
+		if (fp->type == TYPE_DAT_STAGE && fp->inst == inst
+				&& fp->nsid == nsid) {
 			dfps[n_dfps] = *fp;
 			dfps[n_dfps].nsnm = get_file_nsnm(fp->key);
-			if (strcmp(dfps[n_dfps].nsnm, nsnm) == 0) {
-				n_dfps++;
+
+			if (dfps[n_dfps].nsnm != NULL
+					&& strcmp(dfps[n_dfps].nsnm, nsnm) != 0) {
+				if (g_verbose) {
+					printf("Data segment file %08x names namespace %s, but its"
+							" key belongs to namespace %s (id %u).\n",
+							fp->key, dfps[n_dfps].nsnm, nsnm, nsid);
+				}
+
+				free(dfps[n_dfps].nsnm);
+				dfps[n_dfps].nsnm = NULL;
+				data_name_mismatch = true;
+				continue;
 			}
+
+			if (dfps[n_dfps].nsnm == NULL) {
+				dfps[n_dfps].nsnm = strdup(nsnm);
+			}
+
+			n_dfps++;
 		}
 	}
 
@@ -4288,8 +4426,8 @@ analyze_restore_candidate(as_file_t* fps, uint32_t n_fps, uint32_t base_ix)
 
 	// Perform a final sanity check on this restore candidate.
 
-	if (!analyze_restore_sanity(pbfp, ptfp, psfps, n_psfps, smfp, ssfps, n_ssfps,
-			dfps, n_dfps)) {
+	if (data_name_mismatch || !analyze_restore_sanity(pbfp, ptfp, psfps,
+			n_psfps, smfp, ssfps, n_ssfps, dfps, n_dfps)) {
 		if (g_verbose) {
 			printf("Failed restore sanity check for instance %u"
 					", namespace \'%s\' (nsid %d).\n", fps[base_ix].inst,
