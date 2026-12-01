@@ -32,8 +32,10 @@
 // an uninitialized buffer (i.e. some earlier file's name).
 //
 // Each case runs in a child process, so a crash (e.g. writing past the end of
-// a segment) is reported as a failure rather than ending the run. The large
-// cases need about 9 GiB of free disk under TMPDIR (or /tmp) and take a minute.
+// a segment) is reported as a failure rather than ending the run. The two
+// 4 GiB round trips run only with --full: each restores into a 4 GiB file under
+// TMPDIR (or /tmp), one at a time, so they need about 4.3 GiB of free space
+// there (RAM, if it is a tmpfs) and take about 20 seconds.
 //
 
 int asmt_main_unused(int argc, char* argv[]);
@@ -447,8 +449,44 @@ t_name_of_empty_stream(void)
 
 	bool ok = first != NULL && strcmp(first, "testns") == 0 && second == NULL;
 
-	unlink("ad004000.dat.gz");
+	char path[PATH_MAX + 64];
+	snprintf(path, sizeof(path), "%s/ad004000.dat.gz", g_dir);
+	unlink(path);
 	return ok;
+}
+
+// An uncompressed segment file shorter than its segment (e.g. a copy cut
+// short): restore must fail, not spin forever on pread(2) returning 0. The
+// runner's alarm turns a hang into a failure.
+static bool
+t_restore_rejects_short_plain_file(void)
+{
+	size_t segsz = 2 * MiB;
+	uint8_t* data = calloc(1, MiB);
+	int fd = open_new("plain.dat");
+
+	if (fd < 0 || write(fd, data, MiB) != (ssize_t)MiB) {
+		return false;
+	}
+
+	close(fd);
+
+	uint8_t* dst = map_anon(segsz);
+	uLong crc = 0;
+
+	fd = open_existing("plain.dat");
+
+	bool ok = pread_file(fd, dst, segsz, g_shmid, 0600, getuid(), getgid(),
+			&crc);
+
+	close(fd);
+
+	if (ok) {
+		printf("  pread_file accepted a 1 MiB file for a 2 MiB segment\n");
+		return false;
+	}
+
+	return true;
 }
 
 //==========================================================
@@ -468,6 +506,7 @@ static const test_t TESTS[] = {
 	{ "restore rejects short stream (4 GiB + 1 MiB header)", t_restore_rejects_short_stream },
 	{ "restore rejects stream longer than segment", t_restore_rejects_long_stream },
 	{ "empty stream has no namespace name", t_name_of_empty_stream },
+	{ "restore rejects short uncompressed file", t_restore_rejects_short_plain_file },
 };
 
 int
@@ -491,15 +530,15 @@ main(int argc, char* argv[])
 	g_verbose = true;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
-	bool quick = argc > 1 && strcmp(argv[1], "--quick") == 0;
+	bool full = argc > 1 && strcmp(argv[1], "--full") == 0;
 	int n = (int)(sizeof(TESTS) / sizeof(TESTS[0]));
 	int failures = 0, run = 0;
 
 	printf("compressed segment file tests (dir %s)\n", g_dir);
 
 	for (int i = 0; i < n; i++) {
-		if (quick && (TESTS[i].fn == t_exact_4g || TESTS[i].fn == t_over_4g)) {
-			printf("skip  %s (--quick)\n", TESTS[i].name);
+		if (!full && (TESTS[i].fn == t_exact_4g || TESTS[i].fn == t_over_4g)) {
+			printf("skip  %s (needs --full)\n", TESTS[i].name);
 			continue;
 		}
 
@@ -509,6 +548,7 @@ main(int argc, char* argv[])
 		pid_t pid = fork();
 
 		if (pid == 0) {
+			alarm(120); // a hang (e.g. a read loop that never ends) fails
 			_exit(TESTS[i].fn() ? 0 : 1);
 		}
 

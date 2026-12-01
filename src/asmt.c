@@ -1750,6 +1750,7 @@ get_file_nsnm_compressed(key_t key)
 		}
 	
 		(void)inflateEnd(&infstream);
+		free(cmp_buf);
 		close(fd);
 		return NULL;
 	}
@@ -3508,7 +3509,12 @@ pwrite_file(int fd, const void* buf, size_t segsz, mode_t mode,
 
 	while ((bytes_written = pwrite(fd, buf, (size_t)newsize, offset)) != newsize) {
 		if (bytes_written == 0) {
-			continue;
+			// No progress would loop forever - treat it as an error.
+			if (g_verbose) {
+				printf("Unable to pwrite(2) file: no bytes written.\n");
+			}
+
+			return false;
 		}
 		else if (bytes_written < 0) {
 			char errbuff[MAX_BUFFER];
@@ -3879,7 +3885,16 @@ pread_file(int fd, void* buf, size_t segsz, int shmid, mode_t mode,
 
 	while ((bytes_read = pread(fd, buf, (size_t)newsize, offset)) != newsize) {
 		if (bytes_read == 0) {
-			continue;
+			// End of file before the whole segment was read: the file is
+			// shorter than the segment. Retrying would loop forever.
+			if (g_verbose) {
+				printf("Segment file is shorter than its segment:"
+						" read %lu of %lu bytes.\n",
+						(unsigned long)(segsz - (size_t)newsize),
+						(unsigned long)segsz);
+			}
+
+			return false;
 		}
 		else if (bytes_read < 0) {
 			char errbuff[MAX_BUFFER];
@@ -4051,7 +4066,17 @@ analyze_restore(void)
 
 			fp->nsnm = get_file_nsnm(fp->key);
 
-			if (fp->nsnm == NULL || strcmp(g_nsnm, fp->nsnm) != 0) {
+			if (fp->nsnm == NULL) {
+				if (g_verbose) {
+					printf("Data segment file %08x holds no namespace name"
+							" (empty or unreadable) and is skipped.\n",
+							fp->key);
+				}
+
+				continue;
+			}
+
+			if (strcmp(g_nsnm, fp->nsnm) != 0) {
 				continue;
 			}
 
@@ -5202,7 +5227,7 @@ restore_candidate_check_crc32(as_io_t ios[], uint32_t n_ios)
 
 		// Actually compute the crc32 for this segment.
 
-		uLong segment_crc32 = crc32(g_crc32_init, memptr, (uInt)ios[i].segsz);
+		uLong segment_crc32 = crc32_big(g_crc32_init, memptr, ios[i].segsz);
 		shmdt(memptr);
 
 		// Compare the crc32 value just computed with the one computed

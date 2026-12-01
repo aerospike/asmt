@@ -61,8 +61,9 @@ asmt: target_dir $(ASMT_OBJECTS)
 # Unit tests. The test includes asmt.c to reach its static functions, so it
 # only needs hardware.o (and the same libraries) to link.
 ASMT_TEST_BINARY = $(DIR_BIN)/asmt_test
-# The compressed-file test round-trips 4 GiB+ segments (about 9 GiB of disk
-# under TMPDIR, a minute or so). ZFILE_TEST_ARGS=--quick skips those two cases.
+# The compressed-file test skips its two 4 GiB round trips by default.
+# ZFILE_TEST_ARGS=--full runs them: about 4.3 GiB free under TMPDIR (or /tmp,
+# which is RAM if it is a tmpfs) and about 20 seconds.
 ASMT_ZFILE_TEST_BINARY = $(DIR_BIN)/asmt_zfile_test
 ZFILE_TEST_ARGS ?=
 HARDWARE_OBJECT = $(DIR_OBJ)/src/hardware.o
