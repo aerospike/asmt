@@ -3831,11 +3831,20 @@ zread_file(int fd, void* buf, size_t filsz, size_t segsz, int shmid,
 	free(cmp_buf);
 	cmp_buf = NULL;
 
-	if (ret != Z_STREAM_END || produced != segsz) {
+	if (produced != segsz) {
 		if (g_verbose) {
 			printf("Compressed file is incomplete: it restores %lu of %lu"
 					" bytes. The backup is not usable.\n",
 					(unsigned long)produced, (unsigned long)segsz);
+		}
+
+		return false;
+	}
+
+	if (ret != Z_STREAM_END) {
+		if (g_verbose) {
+			printf("Compressed file ends before the end of its stream"
+					" (missing gzip trailer). The backup is not usable.\n");
 		}
 
 		return false;
@@ -3954,6 +3963,7 @@ pread_file(int fd, void* buf, size_t segsz, int shmid, mode_t mode,
 static bool
 analyze_restore(void)
 {
+	bool orphan_failed = false;
 	as_file_t* fps = NULL;
 	int error;
 
@@ -4056,6 +4066,14 @@ analyze_restore(void)
 	    as_file_t dfps[MAX_DATA_STAGES] = { 0 };
 	    uint32_t n_dfps = 0;
 
+	    // Data files with no readable name (e.g. an empty file from an older
+	    // asmt that truncated 4 GiB segments), checked below against the
+	    // namespace ids of the files being restored.
+
+	    key_t unnamed_keys[MAX_DATA_STAGES];
+	    uint32_t unnamed_nsids[MAX_DATA_STAGES];
+	    uint32_t n_unnamed = 0;
+
 	    for (uint32_t ix = 0; ix < n_fps; ix++) {
 			as_file_t* fp = &fps[ix];
 
@@ -4067,10 +4085,10 @@ analyze_restore(void)
 			fp->nsnm = get_file_nsnm(fp->key);
 
 			if (fp->nsnm == NULL) {
-				if (g_verbose) {
-					printf("Data segment file %08x holds no namespace name"
-							" (empty or unreadable) and is skipped.\n",
-							fp->key);
+				if (n_unnamed < MAX_DATA_STAGES) {
+					unnamed_keys[n_unnamed] = fp->key;
+					unnamed_nsids[n_unnamed] = fp->nsid;
+					n_unnamed++;
 				}
 
 				continue;
@@ -4085,7 +4103,28 @@ analyze_restore(void)
 			dfps[n_dfps++] = *fp;
 	    }
 
-	    if (n_dfps) {
+	    // An unnamed file that shares a namespace id with the files being
+	    // restored is very likely one of this namespace's stripes: restoring
+	    // the others without it would leave the namespace incomplete.
+
+	    for (uint32_t ux = 0; ux < n_unnamed; ux++) {
+			for (uint32_t dx = 0; dx < n_dfps; dx++) {
+				if (unnamed_nsids[ux] == dfps[dx].nsid) {
+					printf("Data segment file %08x holds no namespace name"
+							" (empty or unreadable) but shares namespace id %u"
+							" with namespace \'%s\'. Not restoring.\n",
+							unnamed_keys[ux], unnamed_nsids[ux], g_nsnm);
+					orphan_failed = true;
+					break;
+				}
+			}
+	    }
+
+	    if (orphan_failed) {
+			candidates = true;
+	    }
+
+	    if (n_dfps && !orphan_failed) {
 			qsort((void*)dfps, (size_t)n_dfps, sizeof(as_file_t),
 					qsort_compare_files);
 
@@ -4096,7 +4135,10 @@ analyze_restore(void)
 			}
 
 			if (!g_analyze) {
-			    restore_candidate(NULL, NULL, NULL, 0, NULL, NULL, 0, dfps, n_dfps);
+			    if (!restore_candidate(NULL, NULL, NULL, 0, NULL, NULL, 0, dfps,
+						n_dfps)) {
+					orphan_failed = true;
+			    }
 			}
 
 			candidates = true;
@@ -4135,7 +4177,7 @@ analyze_restore(void)
 		fps = NULL;
 	}
 
-	return true;
+	return !orphan_failed;
 }
 
 // Analyze whether to restore a candidate set of segment files.
@@ -4401,43 +4443,43 @@ analyze_restore_candidate(as_file_t* fps, uint32_t n_fps, uint32_t base_ix)
 	as_file_t dfps[MAX_DATA_STAGES] = { 0 };
 	uint32_t n_dfps = 0;
 
-	bool data_name_mismatch = false;
-
 	for (uint32_t ix = 0; ix < n_fps; ix++) {
 		as_file_t* fp = &fps[ix];
 
-		// Match data stages to the namespace by instance and namespace id,
-		// both taken from the file name (the shared memory key), as for every
-		// other segment type. The name inside the data file is only a cross
-		// check: it may be missing, e.g. in an empty file from an older asmt
-		// that truncated 4 GiB segments, and must never re-home a file to a
-		// different namespace.
+		if (fp->type != TYPE_DAT_STAGE || fp->inst != inst) {
+			continue;
+		}
 
-		if (fp->type == TYPE_DAT_STAGE && fp->inst == inst
-				&& fp->nsid == nsid) {
-			dfps[n_dfps] = *fp;
-			dfps[n_dfps].nsnm = get_file_nsnm(fp->key);
+		// Match data stages to the namespace by the name inside the data file,
+		// as backup groups them: a data stage's namespace id can differ from
+		// the base segment's. Only a file with no readable name (e.g. an empty
+		// file from an older asmt that truncated 4 GiB segments) falls back to
+		// the namespace id in its key - so it is restored with, and rejected by,
+		// its own namespace rather than skipped or re-homed by a stale name.
 
-			if (dfps[n_dfps].nsnm != NULL
-					&& strcmp(dfps[n_dfps].nsnm, nsnm) != 0) {
-				if (g_verbose) {
-					printf("Data segment file %08x names namespace %s, but its"
-							" key belongs to namespace %s (id %u).\n",
-							fp->key, dfps[n_dfps].nsnm, nsnm, nsid);
-				}
+		char* file_nsnm = get_file_nsnm(fp->key);
 
-				free(dfps[n_dfps].nsnm);
-				dfps[n_dfps].nsnm = NULL;
-				data_name_mismatch = true;
+		if (file_nsnm != NULL) {
+			if (strcmp(file_nsnm, nsnm) != 0) {
+				free(file_nsnm);
 				continue;
 			}
-
-			if (dfps[n_dfps].nsnm == NULL) {
-				dfps[n_dfps].nsnm = strdup(nsnm);
+		}
+		else if (fp->nsid == nsid) {
+			if (g_verbose) {
+				printf("Data segment file %08x holds no namespace name; matched to"
+						" namespace \'%s\' by its key.\n", fp->key, nsnm);
 			}
 
-			n_dfps++;
+			file_nsnm = strdup(nsnm);
 		}
+		else {
+			continue;
+		}
+
+		dfps[n_dfps] = *fp;
+		dfps[n_dfps].nsnm = file_nsnm;
+		n_dfps++;
 	}
 
 	// If verbose, display a list of matching segment files.
@@ -4451,8 +4493,8 @@ analyze_restore_candidate(as_file_t* fps, uint32_t n_fps, uint32_t base_ix)
 
 	// Perform a final sanity check on this restore candidate.
 
-	if (data_name_mismatch || !analyze_restore_sanity(pbfp, ptfp, psfps,
-			n_psfps, smfp, ssfps, n_ssfps, dfps, n_dfps)) {
+	if (!analyze_restore_sanity(pbfp, ptfp, psfps, n_psfps, smfp, ssfps,
+			n_ssfps, dfps, n_dfps)) {
 		if (g_verbose) {
 			printf("Failed restore sanity check for instance %u"
 					", namespace \'%s\' (nsid %d).\n", fps[base_ix].inst,

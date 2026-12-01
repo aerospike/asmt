@@ -52,6 +52,22 @@ int asmt_main_unused(int argc, char* argv[]);
 #define GiB ((size_t)1 << 30)
 
 static char g_dir[PATH_MAX];
+static char g_dir_saved[PATH_MAX];
+
+// craft_file() and friends write under g_dir; point them elsewhere for a while.
+static char*
+g_dir_override(const char* dir)
+{
+	snprintf(g_dir_saved, sizeof(g_dir_saved), "%s", g_dir);
+	snprintf(g_dir, sizeof(g_dir), "%s", dir);
+	return g_dir_saved;
+}
+
+static void
+g_dir_restore(const char* saved)
+{
+	snprintf(g_dir, sizeof(g_dir), "%s", saved);
+}
 static int g_shmid = -1;
 
 //==========================================================
@@ -489,6 +505,96 @@ t_restore_rejects_short_plain_file(void)
 	return true;
 }
 
+// A stream cut just before its gzip trailer: every data byte is there, so the
+// segment fills exactly, but the stream never ends. Restore must refuse it.
+static bool
+t_restore_rejects_missing_trailer(void)
+{
+	size_t segsz = MiB;
+	uint8_t* data = calloc(1, segsz);
+
+	memset(data, 0x7E, segsz);
+
+	if (!craft_file("notrailer.dat.gz", segsz, data, segsz)) {
+		return false;
+	}
+
+	char path[PATH_MAX + 64];
+	snprintf(path, sizeof(path), "%s/notrailer.dat.gz", g_dir);
+
+	off_t full = file_size("notrailer.dat.gz");
+
+	if (truncate(path, full - 8) != 0) { // gzip trailer: crc32 + isize
+		return false;
+	}
+
+	uint8_t* dst = map_anon(segsz);
+	uLong crc = 0;
+	int fd = open_existing("notrailer.dat.gz");
+	bool ok = zread_file(fd, dst, (size_t)(full - 8), segsz, g_shmid, 0600,
+			getuid(), getgid(), &crc);
+
+	close(fd);
+
+	if (ok) {
+		printf("  zread_file accepted a stream with no gzip trailer\n");
+		return false;
+	}
+
+	return true;
+}
+
+// Restore by namespace with no base files (orphaned data stages): a data file
+// with no readable name that shares the namespace id of the named files being
+// restored must fail the restore, not be skipped while the rest restore.
+static bool
+orphan_restore(bool with_unnamed)
+{
+	char dir[PATH_MAX + 64];
+	snprintf(dir, sizeof(dir), "%s/orphan%d", g_dir, with_unnamed ? 1 : 0);
+
+	if (mkdir(dir, 0700) != 0) {
+		return false;
+	}
+
+	char* saved_dir = g_dir_override(dir);
+
+	uint8_t seg[4096] = { 0 };
+
+	memcpy(seg + DATA_NAMESPACE_OFF, "testns", 6);
+
+	bool ok = craft_file("ad005000.dat.gz", sizeof(seg), seg, sizeof(seg));
+
+	if (ok && with_unnamed) {
+		ok = craft_file("ad005001.dat.gz", (size_t)4 * GiB, "", 0);
+	}
+
+	g_dir_restore(saved_dir);
+
+	if (!ok) {
+		return false;
+	}
+
+	g_pathdir = dir;
+	g_nsnm = "testns";
+	g_inst = 0;
+	g_analyze = true;
+
+	return analyze_restore();
+}
+
+static bool
+t_orphan_restore_fails_on_unnamed_stripe(void)
+{
+	bool control = orphan_restore(false);
+	bool with_unnamed = orphan_restore(true);
+
+	printf("  named stripe only -> %s; plus unnamed stripe, same nsid -> %s\n",
+			control ? "ok" : "failed", with_unnamed ? "ok" : "failed");
+
+	return control && !with_unnamed;
+}
+
 //==========================================================
 // Runner.
 //
@@ -507,6 +613,8 @@ static const test_t TESTS[] = {
 	{ "restore rejects stream longer than segment", t_restore_rejects_long_stream },
 	{ "empty stream has no namespace name", t_name_of_empty_stream },
 	{ "restore rejects short uncompressed file", t_restore_rejects_short_plain_file },
+	{ "restore rejects stream with no gzip trailer", t_restore_rejects_missing_trailer },
+	{ "orphan restore fails on an unnamed stripe", t_orphan_restore_fails_on_unnamed_stripe },
 };
 
 int
